@@ -1,0 +1,7 @@
+-- CreateEnum
+CREATE TYPE "JobKind" AS ENUM ('UPLOAD', 'INSTRUCTION');
+
+-- AlterTable
+ALTER TABLE "Job" ADD COLUMN     "kind" "JobKind" NOT NULL DEFAULT 'UPLOAD',
+ALTER COLUMN "originalFilename" DROP NOT NULL,
+ALTER COLUMN "localPath" DROP NOT NULL;

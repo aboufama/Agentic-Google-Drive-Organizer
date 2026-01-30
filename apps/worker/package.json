@@ -1,0 +1,25 @@
+{
+  "name": "worker",
+  "private": true,
+  "version": "0.0.1",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "@drive-sort-agent/shared": "workspace:*",
+    "@napi-rs/canvas": "^0.1.51",
+    "bullmq": "^5.16.0",
+    "dotenv": "^16.4.5",
+    "googleapis": "^133.0.0",
+    "mime-types": "^2.1.35",
+    "pdf-parse": "^1.1.1",
+    "pdfjs-dist": "^4.4.168",
+    "sharp": "^0.33.4",
+    "tesseract.js": "^5.0.5"
+  },
+  "devDependencies": {
+    "@types/node": "^20.12.12",
+    "typescript": "^5.4.5"
+  }
+}

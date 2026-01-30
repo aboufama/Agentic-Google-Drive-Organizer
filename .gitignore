@@ -1,0 +1,17 @@
+node_modules
+.env
+.env.local
+.env.*.local
+dist
+.next
+out
+build
+uploads
+package-lock.json
+yarn-error.log
+pnpm-debug.log
+.claude
+.gemini
+.agent
+.DS_Store
+*.log

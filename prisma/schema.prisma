@@ -1,0 +1,178 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum JobStatus {
+  PENDING
+  PROCESSING
+  AWAITING_CONFIRMATION
+  COMPLETED
+  FAILED
+}
+
+enum JobKind {
+  UPLOAD
+  INSTRUCTION
+}
+
+enum QuestionStatus {
+  PENDING
+  ANSWERED
+  AUTO_RESOLVED
+}
+
+model User {
+  id        Int       @id @default(autoincrement())
+  email     String?
+  createdAt DateTime  @default(now())
+  tokens    GoogleToken?
+  driveRoot DriveRoot?
+  jobs      Job[]
+}
+
+model GoogleToken {
+  id           Int      @id @default(autoincrement())
+  userId       Int      @unique
+  accessToken  String?
+  refreshToken String
+  scope        String?
+  expiryDate   DateTime?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id])
+}
+
+model DriveRoot {
+  id        Int      @id @default(autoincrement())
+  userId    Int      @unique
+  folderId  String
+  name      String?
+  description String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user    User          @relation(fields: [userId], references: [id])
+  folders FolderCache[]
+  files   DriveFileCache[]
+  instructions AgentInstruction[]
+  sortingRules SortingRule[]
+}
+
+model FolderCache {
+  id          Int      @id @default(autoincrement())
+  driveRootId Int
+  folderId    String
+  parentId    String?
+  name        String
+  path        String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  driveRoot DriveRoot @relation(fields: [driveRootId], references: [id])
+
+  @@index([driveRootId, path])
+  @@unique([driveRootId, folderId])
+  @@unique([driveRootId, path])
+}
+
+model Job {
+  id               String    @id @default(uuid())
+  userId           Int
+  kind             JobKind   @default(UPLOAD)
+  status           JobStatus @default(PENDING)
+  originalFilename String?
+  content          String?
+  mimeType         String?
+  size             Int?
+  localPath        String?
+  driveFileId      String?
+  destFolderId     String?
+  destPath         String?
+  error            String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  user      User         @relation(fields: [userId], references: [id])
+  events    JobEvent[]
+  questions AgentQuestion[]
+}
+
+model DriveFileCache {
+  id          Int      @id @default(autoincrement())
+  driveRootId Int
+  fileId      String
+  folderId    String
+  name        String
+  path        String
+  content     String
+  mimeType    String?
+  size        Int?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  driveRoot DriveRoot @relation(fields: [driveRootId], references: [id])
+
+  @@index([driveRootId, path])
+  @@unique([driveRootId, fileId])
+}
+
+model JobEvent {
+  id        Int      @id @default(autoincrement())
+  jobId     String
+  type      String
+  message   String
+  data      Json?
+  createdAt DateTime @default(now())
+
+  job Job @relation(fields: [jobId], references: [id])
+
+  @@index([jobId, id])
+}
+
+model AgentQuestion {
+  id        Int            @id @default(autoincrement())
+  jobId     String
+  status    QuestionStatus @default(PENDING)
+  title     String
+  reasoning String
+  choices   Json
+  answer    Json?
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+
+  job Job @relation(fields: [jobId], references: [id])
+}
+
+model AgentInstruction {
+  id          Int      @id @default(autoincrement())
+  driveRootId Int
+  content     String
+  createdAt   DateTime @default(now())
+  appliedAt   DateTime?
+
+  driveRoot DriveRoot @relation(fields: [driveRootId], references: [id])
+
+  @@index([driveRootId, appliedAt])
+}
+
+model SortingRule {
+  id          Int      @id @default(autoincrement())
+  driveRootId Int
+  pattern     String
+  destination String
+  confidence  Float    @default(0.5)
+  hitCount    Int      @default(1)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  driveRoot DriveRoot @relation(fields: [driveRootId], references: [id])
+
+  @@index([driveRootId, confidence])
+  @@unique([driveRootId, pattern])
+}
