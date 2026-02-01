@@ -365,20 +365,30 @@ async function quickClassify(
   if (folderPaths.length === 0) return null;
 
   const prompt = [
-    "You are a file sorter. Given a file and existing folders, respond ONLY with JSON:",
+    "You are a quick file sorter. Given a filename, its type, and a list of existing folders,",
+    "pick the BEST existing folder for this file.",
+    "",
+    "Respond ONLY with JSON:",
     '{"path": "/exact/folder/path", "confidence": 0.0-1.0}',
     "",
+    "confidence = how sure you are that this file belongs in that specific folder.",
+    "Use the learned patterns below as strong hints — if a pattern matches, confidence should be high (≥0.8).",
+    "If no folder is an obvious fit, return confidence < 0.5.",
     "",
     `File: ${filename}`,
     `Type: ${mimeType || "unknown"}`,
-    `Content hint: ${(content || "").slice(0, 200)}`,
+    ...(content ? [`Content hint: ${content.slice(0, 200)}`] : []),
     "",
     "Existing folders:",
     ...folderPaths.slice(0, 100),
   ];
 
   if (sortingRules) {
-    prompt.push("", "Learned patterns:", sortingRules);
+    prompt.push(
+      "",
+      "Learned patterns (previous sorts — use these as strong signals):",
+      sortingRules
+    );
   }
 
   try {
@@ -404,6 +414,9 @@ async function tryQuickMatch(jobId: string): Promise<boolean> {
   const job = await prisma.job.findUnique({ where: { id: jobId } });
   if (!job || job.status !== "PENDING" || job.kind !== "UPLOAD") return false;
 
+  // Log immediately so the UI shows "quick matching" right away
+  await logEvent(jobId, "log", "Quick-matching");
+
   const driveRoot = await prisma.driveRoot.findUnique({ where: { userId: job.userId } });
   if (!driveRoot) return false;
 
@@ -422,8 +435,6 @@ async function tryQuickMatch(jobId: string): Promise<boolean> {
   const rulesText = topRules.length > 0
     ? topRules.map((r) => `"${r.pattern}" → ${r.destination} (confidence: ${r.confidence.toFixed(2)}, hits: ${r.hitCount})`).join("\n")
     : "";
-
-  await logEvent(jobId, "log", "Quick-matching");
 
   const result = await quickClassify(
     job.originalFilename || "",
@@ -2718,6 +2729,11 @@ const worker = new Worker(
   { connection: queueConnection, concurrency: 2 }
 );
 
+// Promise that resolves once the first folder-cache sync completes.
+// The quick-match worker awaits this so it never runs against an empty cache.
+let resolveInitialSync: () => void;
+const initialSyncDone = new Promise<void>((r) => { resolveInitialSync = r; });
+
 worker.on("ready", () => {
   console.log("Worker ready");
 
@@ -2736,8 +2752,10 @@ worker.on("ready", () => {
     }
   };
 
-  // Run once on startup
-  sync();
+  // Run once on startup, then signal quick-match worker it's safe to proceed
+  sync().finally(() => {
+    resolveInitialSync();
+  });
 
   // Run every 15 seconds
   setInterval(sync, 15000);
@@ -2752,15 +2770,22 @@ worker.on("failed", (job, err) => {
 const quickMatchWorker = new Worker(
   "quick-match",
   async (bullJob) => {
+    // Wait for the initial folder-cache sync so we never classify against an empty cache
+    console.log("[quick-match] Waiting for initial sync…");
+    await initialSyncDone;
+
     const jobId = bullJob.data.jobId;
+    console.log(`[quick-match] Processing ${jobId}`);
     try {
       const matched = await tryQuickMatch(jobId);
+      console.log(`[quick-match] ${jobId} matched=${matched}`);
       if (!matched) {
         // No quick match — forward to full agent queue
         await driveQueue.add("sort", { jobId });
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Quick match error";
+      console.error(`[quick-match] ${jobId} error: ${msg}`);
       await logEvent(jobId, "log", `Quick match failed: ${msg}`);
       await driveQueue.add("sort", { jobId });
     }

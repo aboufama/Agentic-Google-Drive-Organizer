@@ -178,6 +178,7 @@ export default function Home() {
 
   // folder tree
   const [folderData, setFolderData] = useState<FolderItem[]>([]);
+  const [treeLoading, setTreeLoading] = useState(false);
   const [folderToDelete, setFolderToDelete] = useState<{ id: string; name: string } | null>(null);
 
   // hopper exit
@@ -187,6 +188,8 @@ export default function Home() {
   const [recordingTime, setRecordingTime] = useState(0);
   const [recordingProcessing, setRecordingProcessing] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
+  const [lastRecordingJobId, setLastRecordingJobId] = useState<string | null>(null);
+  const [lastRecordingName, setLastRecordingName] = useState("");
 
   const eventSourceRef = useRef<Map<string, EventSource>>(new Map());
   const jobIdsRef = useRef<string[]>([]);
@@ -195,6 +198,7 @@ export default function Home() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const recordingStartTimeRef = useRef<number>(0);
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const audioAnimRef = useRef<number | null>(null);
@@ -212,23 +216,60 @@ export default function Home() {
   const failedCount = useMemo(() => trackedFiles.filter((f) => f.status === "failed").length, [trackedFiles]);
   const totalCount = trackedFiles.length;
 
+  // Extract ordered unique phases from the full log history so that phases
+  // arriving in a single SSE batch (e.g. "matching" then "scanning") each get
+  // displayed for a minimum duration instead of the earlier ones being skipped.
+  const phaseHistory = useMemo(() => {
+    const phases: string[] = [];
+    for (const log of logs) {
+      const m = log.message.toLowerCase();
+      let p = "";
+      if (m.includes("quick-match")) p = "matching";
+      else if (m.includes("refreshing")) p = "scanning";
+      else if (m.includes("building")) p = "mapping";
+      else if (m.includes("agent step")) p = "sorting";
+      else if (m.includes("ocr")) p = "reading";
+      else if (m.includes("vision")) p = "looking";
+      else if (m.includes("moved") || m.includes("completed") || m.includes("sorted")) p = "moving";
+      else if (m.includes("folder")) p = "organizing";
+      else if (m.includes("batch")) p = "batching";
+      if (p && phases[phases.length - 1] !== p) phases.push(p);
+    }
+    return phases;
+  }, [logs]);
+
+  // Walk through phaseHistory one entry at a time, holding each for ≥1.2 s.
+  const [shownPhaseIdx, setShownPhaseIdx] = useState(-1);
+  const phaseTimer = useRef<number | null>(null);
+
+  // Reset when a new batch starts or when not working / no phases yet
+  useEffect(() => {
+    if (!isWorking || phaseHistory.length === 0) { setShownPhaseIdx(-1); return; }
+    if (shownPhaseIdx === -1) setShownPhaseIdx(0);
+  }, [isWorking, phaseHistory.length, shownPhaseIdx]);
+
+  // Advance to next phase after minimum hold
+  useEffect(() => {
+    if (shownPhaseIdx < 0) return;
+    if (shownPhaseIdx < phaseHistory.length - 1) {
+      phaseTimer.current = window.setTimeout(() => setShownPhaseIdx((i) => i + 1), 1200);
+      return () => { if (phaseTimer.current) clearTimeout(phaseTimer.current); };
+    }
+  }, [shownPhaseIdx, phaseHistory.length]);
+
   const agentBlurb = useMemo(() => {
     if (isIdle) return "";
     if (isDone) return failedCount > 0 ? "finished" : "done";
     if (isError) return "failed";
+    // Use queued phase if available
+    if (shownPhaseIdx >= 0 && shownPhaseIdx < phaseHistory.length) {
+      return phaseHistory[shownPhaseIdx];
+    }
+    // Fallback for messages not captured as named phases
     const msg = latestLog?.message || "";
-    if (msg.toLowerCase().includes("refreshing")) return "scanning";
-    if (msg.toLowerCase().includes("building")) return "mapping";
-    if (msg.toLowerCase().includes("quick-match")) return "matching";
-    if (msg.toLowerCase().includes("agent step")) return "sorting";
-    if (msg.toLowerCase().includes("ocr")) return "reading";
-    if (msg.toLowerCase().includes("vision")) return "looking";
-    if (msg.toLowerCase().includes("moved") || msg.toLowerCase().includes("completed") || msg.toLowerCase().includes("sorted")) return "moving";
-    if (msg.toLowerCase().includes("folder")) return "organizing";
-    if (msg.toLowerCase().includes("batch")) return "batching";
     const words = msg.split(/\s+/).slice(0, 2).join(" ").toLowerCase();
     return words || "working";
-  }, [latestLog, isIdle, isDone, isError, failedCount]);
+  }, [isIdle, isDone, isError, failedCount, shownPhaseIdx, phaseHistory, latestLog]);
 
   const spinner = useAsciiSpinner(isWorking || recordingProcessing);
 
@@ -382,11 +423,13 @@ export default function Home() {
       const data = await res.json();
       setFolderData(data.folders || []);
     }
+    setTreeLoading(false);
   }, []);
   fetchFolderTreeRef.current = fetchFolderTree;
 
   useEffect(() => {
     if (state.connected && state.root) {
+      setTreeLoading(true);
       fetchFolderTree();
       // poll for live updates (external drive changes)
       const interval = setInterval(fetchFolderTree, 3000);
@@ -559,17 +602,26 @@ export default function Home() {
       const audioCtx = new AudioContext();
       const source = audioCtx.createMediaStreamSource(stream);
       const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.4;
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.15;
       source.connect(analyser);
       audioContextRef.current = audioCtx;
       analyserRef.current = analyser;
 
-      const dataArray = new Uint8Array(analyser.frequencyBinCount);
+      const dataArray = new Uint8Array(analyser.fftSize);
+      let smoothed = 0;
       const tick = () => {
-        analyser.getByteFrequencyData(dataArray);
-        const avg = dataArray.reduce((a, b) => a + b, 0) / dataArray.length;
-        setAudioLevel(avg / 255);
+        analyser.getByteTimeDomainData(dataArray);
+        let sum = 0;
+        for (let i = 0; i < dataArray.length; i++) {
+          const v = (dataArray[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / dataArray.length);
+        const target = Math.min(1, rms * 3.5);
+        // Lerp: rise fast, fall gently
+        smoothed += (target - smoothed) * (target > smoothed ? 0.35 : 0.12);
+        setAudioLevel(smoothed);
         audioAnimRef.current = requestAnimationFrame(tick);
       };
       tick();
@@ -578,6 +630,7 @@ export default function Home() {
       mediaRecorderRef.current = mediaRecorder;
       setRecording(true);
       setRecordingTime(0);
+      recordingStartTimeRef.current = Date.now();
       recordingTimerRef.current = setInterval(() => setRecordingTime((t) => t + 1), 1000);
     } catch {
       // mic permission denied
@@ -600,6 +653,15 @@ export default function Home() {
       mr.onstop = async () => {
         if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
         setRecording(false);
+
+        const duration = (Date.now() - recordingStartTimeRef.current) / 1000;
+        if (duration < 10) {
+          mr.stream.getTracks().forEach((t) => t.stop());
+          setAudioLevel(0);
+          resolve();
+          return;
+        }
+
         setRecordingProcessing(true);
 
         mr.stream.getTracks().forEach((t) => t.stop());
@@ -613,6 +675,8 @@ export default function Home() {
           const data = await res.json();
 
           if (data.jobId) {
+            setLastRecordingJobId(data.jobId);
+            setLastRecordingName(data.title || "meeting-notes.pdf");
             setJobIds([data.jobId]);
             jobIdsRef.current = [data.jobId];
             setJobStatus({});
@@ -746,6 +810,54 @@ export default function Home() {
     if (res.ok) fetchFolderTree();
     else fetchFolderTree(); // revert on failure
   }, [fetchFolderTree]);
+
+  const moveFileToFolder = useCallback(async (jobId: string, folderId: string, folderPath: string) => {
+    // Optimistically mark as done
+    setTrackedFiles((prev) =>
+      prev.map((f) => f.jobId === jobId ? { ...f, status: "done" as const, destPath: folderPath } : f)
+    );
+
+    // Also update job status map so aggregate "done" check can see it
+    setJobStatus((prev) => {
+      const next = { ...prev, [jobId]: "COMPLETED" };
+      updateAggregateStatus(next);
+      return next;
+    });
+
+    try {
+      const res = await fetch(`/api/jobs/${jobId}/move`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ folderId, folderPath }),
+      });
+
+      if (!res.ok) {
+        // Revert on failure
+        setTrackedFiles((prev) =>
+          prev.map((f) => f.jobId === jobId ? { ...f, status: "pending" as const, destPath: undefined } : f)
+        );
+        setJobStatus((prev) => {
+          const next = { ...prev, [jobId]: "PROCESSING" };
+          updateAggregateStatus(next);
+          return next;
+        });
+      } else {
+        // Close the SSE stream for this job since we handled it manually
+        const es = eventSourceRef.current.get(jobId);
+        if (es) { es.close(); eventSourceRef.current.delete(jobId); }
+        fetchFolderTree();
+      }
+    } catch {
+      setTrackedFiles((prev) =>
+        prev.map((f) => f.jobId === jobId ? { ...f, status: "pending" as const, destPath: undefined } : f)
+      );
+      setJobStatus((prev) => {
+        const next = { ...prev, [jobId]: "PROCESSING" };
+        updateAggregateStatus(next);
+        return next;
+      });
+    }
+  }, [updateAggregateStatus, fetchFolderTree]);
 
   /* ─── talk / instructions ─── */
 
@@ -917,13 +1029,6 @@ export default function Home() {
                   pick a root folder
                 </div>
 
-                <input
-                  className="w-full bg-transparent border-b border-ink/25 pb-2 text-sm text-ink placeholder:text-warm outline-none focus:border-ink/40 transition"
-                  placeholder="workspace name"
-                  value={rootForm.name}
-                  onChange={(e) => setRootForm({ ...rootForm, name: e.target.value })}
-                />
-
                 <textarea
                   className="w-full bg-transparent border-b border-ink/25 pb-2 text-sm text-ink placeholder:text-warm outline-none focus:border-ink/40 transition resize-none min-h-[48px]"
                   placeholder="description (context for the agent)"
@@ -961,11 +1066,10 @@ export default function Home() {
                     {/* select current directory */}
                     <button
                       type="button"
-                      className={`w-full text-left px-3 py-2.5 text-xs flex items-center gap-2.5 transition border-b border-ink/10 ${
-                        rootForm.folderId === currentBrowseId
-                          ? "bg-ink/[0.06] text-ink"
-                          : "text-dim hover:bg-ink/[0.03]"
-                      }`}
+                      className={`w-full text-left px-3 py-2.5 text-xs flex items-center gap-2.5 transition border-b border-ink/10 ${rootForm.folderId === currentBrowseId
+                        ? "bg-ink/[0.06] text-ink"
+                        : "text-dim hover:bg-ink/[0.03]"
+                        }`}
                       onClick={() => {
                         setRootForm((p) => ({
                           ...p,
@@ -995,11 +1099,10 @@ export default function Home() {
                         browseFolders.map((f) => (
                           <div
                             key={f.id}
-                            className={`flex items-center px-3 py-2 text-xs transition group ${
-                              rootForm.folderId === f.id
-                                ? "bg-ink/[0.05]"
-                                : "hover:bg-ink/[0.03]"
-                            }`}
+                            className={`flex items-center px-3 py-2 text-xs transition group ${rootForm.folderId === f.id
+                              ? "bg-ink/[0.05]"
+                              : "hover:bg-ink/[0.03]"
+                              }`}
                           >
                             {/* radio select */}
                             <button
@@ -1151,22 +1254,36 @@ export default function Home() {
       />
 
       {/* ─── main content row ─── */}
-      <div className="flex items-center gap-8">
-        {/* ─── recording panel (left of drop zone) ─── */}
-        <div className="flex flex-col items-center justify-center shrink-0">
+      <div className="relative">
+        {/* ─── recording panel (absolutely positioned left of drop zone) ─── */}
+        <div className="absolute right-full top-1/2 -translate-y-1/2 mr-8 w-44 flex flex-col items-center justify-center">
           {!recording && !recordingProcessing && (
-            <button
-              onClick={startRecording}
-              className="group flex flex-col items-center gap-2.5 px-5 py-4 border border-ink/15 rounded-xl text-muted hover:text-dim hover:border-ink/25 transition-all"
-              title="Record meeting"
-            >
-              <svg width="18" height="18" viewBox="0 0 20 20" fill="none" className="transition-colors">
-                <rect x="7" y="2" width="6" height="10" rx="3" stroke="currentColor" strokeWidth="1.2" />
-                <path d="M4 10a6 6 0 0012 0" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-                <line x1="10" y1="16" x2="10" y2="18" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-              </svg>
-              <span className="text-[10px] tracking-[0.1em] uppercase whitespace-nowrap">meeting assistant</span>
-            </button>
+            <div className="flex flex-col items-center gap-3">
+              <button
+                onClick={startRecording}
+                className="group flex flex-col items-center gap-2.5 px-5 py-4 border border-ink/15 rounded-xl text-muted hover:text-dim hover:border-ink/25 transition-all"
+                title="Record meeting"
+              >
+                <svg width="18" height="18" viewBox="0 0 20 20" fill="none" className="transition-colors">
+                  <rect x="7" y="2" width="6" height="10" rx="3" stroke="currentColor" strokeWidth="1.2" />
+                  <path d="M4 10a6 6 0 0012 0" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+                  <line x1="10" y1="16" x2="10" y2="18" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+                </svg>
+                <span className="text-[10px] tracking-[0.1em] uppercase whitespace-nowrap">meeting assistant</span>
+              </button>
+              {lastRecordingJobId && (
+                <a
+                  href={`/api/jobs/${lastRecordingJobId}/download`}
+                  className="flex items-center gap-1.5 text-[10px] text-muted hover:text-dim transition-colors max-w-[140px]"
+                  download
+                >
+                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" className="shrink-0">
+                    <path d="M8 2v8m0 0l-3-3m3 3l3-3M3 13h10" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                  <span className="truncate">{lastRecordingName}</span>
+                </a>
+              )}
+            </div>
           )}
 
           {recording && (
@@ -1178,12 +1295,15 @@ export default function Home() {
               {/* audio level bars */}
               <div className="flex items-end gap-[3px] h-10">
                 {Array.from({ length: 5 }).map((_, i) => {
-                  const offsets = [0.3, 0.6, 1.0, 0.7, 0.4];
-                  const barH = Math.max(3, audioLevel * 40 * offsets[i]);
+                  const bases = [0.35, 0.65, 1.0, 0.75, 0.45];
+                  const t = Date.now() / 1000;
+                  const jitter = Math.sin(t * (3.7 + i * 2.1) + i * 1.3) * 0.18
+                    + Math.sin(t * (5.3 + i * 1.7) + i * 2.7) * 0.12;
+                  const barH = Math.max(3, audioLevel * 40 * (bases[i] + jitter));
                   return (
                     <div
                       key={i}
-                      className="w-[3px] rounded-full bg-red-400 transition-all duration-75"
+                      className="w-[3px] rounded-full bg-red-400 transition-[height] duration-100 ease-out"
                       style={{ height: `${barH}px` }}
                     />
                   );
@@ -1258,11 +1378,17 @@ export default function Home() {
                 {isWorking && (
                   <>
                     {/* left column: pending files */}
-                    <div className="flex-1 flex flex-col items-start justify-center gap-1 min-w-0">
+                    <div className="flex-1 flex flex-col items-start justify-center gap-1 min-w-0 overflow-y-auto max-h-full">
                       {pendingFiles.map((f) => (
                         <div
                           key={f.jobId}
-                          className="text-[11px] text-muted truncate max-w-full animate-fade-in"
+                          draggable
+                          onDragStart={(e) => {
+                            e.dataTransfer.setData("application/job-id", f.jobId);
+                            e.dataTransfer.setData("application/job-name", f.name);
+                            e.dataTransfer.effectAllowed = "move";
+                          }}
+                          className="text-[11px] text-muted truncate max-w-full animate-fade-in shrink-0 cursor-grab active:cursor-grabbing"
                           title={f.name}
                         >
                           {truncateName(f.name)}
@@ -1290,12 +1416,18 @@ export default function Home() {
                     </div>
 
                     {/* right column: done files */}
-                    <div className="flex-1 flex flex-col items-end justify-center gap-1 min-w-0">
+                    <div className="flex-1 flex flex-col items-end justify-center gap-1 min-w-0 overflow-y-auto max-h-full">
                       {doneFiles.map((f, i) => (
                         <div
                           key={f.jobId}
+                          draggable={f.status !== "failed"}
+                          onDragStart={(e) => {
+                            e.dataTransfer.setData("application/job-id", f.jobId);
+                            e.dataTransfer.setData("application/job-name", f.name);
+                            e.dataTransfer.effectAllowed = "move";
+                          }}
                           className={`text-[11px] truncate max-w-full ${!exiting ? "animate-slide-up" : ""
-                            } ${f.status === "failed" ? "text-dim line-through" : "text-ink/70"}`}
+                            } ${f.status === "failed" ? "text-dim line-through" : "text-ink/70 cursor-grab active:cursor-grabbing"}`}
                           style={{
                             opacity: exiting ? 0 : 1,
                             transition: exiting
@@ -1313,13 +1445,12 @@ export default function Home() {
 
                 {/* ── done: show where each file went ── */}
                 {(isDone || (isError && !isWorking)) && (
-                  <div className="w-full flex flex-col items-center justify-center gap-1.5">
+                  <div className="w-full flex flex-col items-center justify-center gap-1.5 overflow-y-auto max-h-full">
                     {doneFiles.map((f, i) => (
                       <div
                         key={f.jobId}
-                        className={`text-[11px] truncate max-w-full animate-fade-in ${
-                          f.status === "failed" ? "text-dim line-through" : "text-ink/70"
-                        }`}
+                        className={`text-[11px] truncate max-w-full animate-fade-in ${f.status === "failed" ? "text-dim line-through" : "text-ink/70"
+                          }`}
                         style={{
                           opacity: exiting ? 0 : 1,
                           transition: exiting
@@ -1344,9 +1475,23 @@ export default function Home() {
 
           {/* ─── talk bar (aligned with dashed border) ─── */}
           <div className="absolute top-full left-4 right-4 mt-3 z-10" ref={talkRef}>
-            <div className="border border-ink/20 rounded-lg overflow-hidden">
-              {/* Working state - show spinner + live modification count */}
-              {isWorking && !hasFiles ? (
+            <div className="border border-ink/20 rounded-lg overflow-hidden bg-sand/95 backdrop-blur">
+              {/* Prioritize AI Questions or Delete Confirm over standard Talk Bar content */}
+              {questions.length > 0 ? (
+                <QuestionCard
+                  question={questions[0]}
+                  onAnswer={answerQuestion}
+                  onFetchFolders={fetchFolderOptions}
+                  folderOptions={folderOptions}
+                />
+              ) : folderToDelete ? (
+                <DeleteConfirmModal
+                  name={folderToDelete.name}
+                  onConfirm={confirmDeleteFolder}
+                  onCancel={() => setFolderToDelete(null)}
+                />
+              ) : isWorking && !hasFiles ? (
+                /* Working state - show spinner + live modification count */
                 <div className="w-full px-3 py-2 flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <span className="text-dim text-xs font-medium">{spinner}</span>
@@ -1424,35 +1569,15 @@ export default function Home() {
               )}
             </div>
           </div>
-          {/* ─── popups: under talk bar, right aligned ─── */}
-          <div className="absolute top-full right-4 mt-16 z-20 flex flex-col items-end gap-2 pointer-events-none">
-            <div className="pointer-events-auto min-w-[288px] flex flex-col gap-2">
-              {/* Questions */}
-              {questions.map((q) => (
-                <QuestionCard
-                  key={q.id}
-                  question={q}
-                  onAnswer={answerQuestion}
-                  onFetchFolders={fetchFolderOptions}
-                  folderOptions={folderOptions}
-                />
-              ))}
 
-              {/* Delete Confirm */}
-              {folderToDelete && (
-                <DeleteConfirmModal
-                  name={folderToDelete.name}
-                  onConfirm={confirmDeleteFolder}
-                  onCancel={() => setFolderToDelete(null)}
-                />
-              )}
-            </div>
+        {/* ─── folder map (absolutely positioned right of drop zone) ─── */}
+        {treeLoading && !hasTree && (
+          <div className="hidden lg:flex absolute left-full top-4 ml-8 flex-col w-64 animate-fade-in">
+            <div className="text-[10px] text-muted tracking-[0.15em] uppercase">fetching folders...</div>
           </div>
-        </div>
-
-        {/* ─── folder map (right side) ─── */}
+        )}
         {hasTree && (
-          <div className="hidden lg:flex flex-col w-64 max-h-[480px] flex-shrink-0 animate-fade-in">
+          <div className="hidden lg:flex absolute left-full top-4 ml-8 flex-col w-64 max-h-[480px] animate-fade-in">
             <div className="text-[10px] font-bold text-ink/80 tracking-[0.15em] uppercase mb-2 flex-shrink-0">folders</div>
             <div className="overflow-y-auto pr-2 flex-1">
               <FolderTreeView
@@ -1461,13 +1586,12 @@ export default function Home() {
                 onDeleteFolder={requestDeleteFolder}
                 onMoveFolder={moveFolder}
                 onRenameFolder={renameFolder}
+                onMoveFileToFolder={moveFileToFolder}
               />
             </div>
           </div>
         )}
-
-        {/* ─── popups: questions & delete confirm (positioned right of talk bar) ─── */}
-
+      </div>
       </div>
 
       {/* root info moved to DriveSelector (top left) */}
@@ -1482,6 +1606,7 @@ interface TreeCallbacks {
   onDeleteFolder: (folderId: string, name: string) => void;
   onMoveFolder: (folderId: string, destFolderId: string) => void;
   onRenameFolder: (folderId: string, newName: string) => void;
+  onMoveFileToFolder?: (jobId: string, folderId: string, folderPath: string) => void;
 }
 
 function FolderTreeView({
@@ -1490,6 +1615,7 @@ function FolderTreeView({
   onDeleteFolder,
   onMoveFolder,
   onRenameFolder,
+  onMoveFileToFolder,
 }: { node: FolderNode } & TreeCallbacks) {
   const [adding, setAdding] = useState(false);
   const [newName, setNewName] = useState("");
@@ -1517,6 +1643,7 @@ function FolderTreeView({
           onDeleteFolder={onDeleteFolder}
           onMoveFolder={onMoveFolder}
           onRenameFolder={onRenameFolder}
+          onMoveFileToFolder={onMoveFileToFolder}
         />
       ))}
       {adding && (
@@ -1555,6 +1682,7 @@ function TreeLine({
   onDeleteFolder,
   onMoveFolder,
   onRenameFolder,
+  onMoveFileToFolder,
 }: { node: FolderNode; level: number; isLast: boolean } & TreeCallbacks) {
   const [open, setOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
@@ -1609,9 +1737,16 @@ function TreeLine({
         e.preventDefault();
         e.stopPropagation();
         setDragOver(false);
+        // folder-to-folder move
         const srcId = e.dataTransfer.getData("application/folder-id");
         if (srcId && node.folderId && srcId !== node.folderId) {
           onMoveFolder(srcId, node.folderId);
+          return;
+        }
+        // file-to-folder move
+        const jobId = e.dataTransfer.getData("application/job-id");
+        if (jobId && node.folderId && onMoveFileToFolder) {
+          onMoveFileToFolder(jobId, node.folderId, node.path);
         }
       }}
     >
@@ -1728,6 +1863,7 @@ function TreeLine({
             onDeleteFolder={onDeleteFolder}
             onMoveFolder={onMoveFolder}
             onRenameFolder={onRenameFolder}
+            onMoveFileToFolder={onMoveFileToFolder}
           />
         </div>
       ))}
@@ -1751,7 +1887,7 @@ function QuestionCard({
   const [showFolders, setShowFolders] = useState(false);
 
   return (
-    <div className="bg-sand/95 backdrop-blur border border-ink/20 rounded-xl p-3 space-y-2 shadow-[0_2px_16px_rgba(0,0,0,0.06)]">
+    <div className="p-3 space-y-2">
       <div className="text-[11px] text-ink">{question.title}</div>
       <div className="text-[10px] text-muted leading-relaxed">{question.reasoning}</div>
       <div className="flex flex-wrap gap-1.5">
@@ -1984,6 +2120,20 @@ function DriveSelector({
 
           {/* actions */}
           <div className="py-1">
+            {rootFolderId && (
+              <a
+                href={`https://drive.google.com/drive/folders/${rootFolderId}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setOpen(false)}
+                className="w-full text-left px-3 py-2 text-[11px] text-dim hover:text-ink hover:bg-ink/[0.04] transition-colors flex items-center gap-2"
+              >
+                <svg width="14" height="14" viewBox="0 0 14 14" className="text-muted shrink-0">
+                  <path d="M9 2L12 5L9 8M12 5H5M2 6v5h8" stroke="currentColor" strokeWidth="1" fill="none" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+                open in google drive
+              </a>
+            )}
             <button
               onClick={() => {
                 setOpen(false);
@@ -2004,9 +2154,9 @@ function DriveSelector({
               className="w-full text-left px-3 py-2 text-[11px] text-dim hover:text-ink hover:bg-ink/[0.04] transition-colors flex items-center gap-2"
             >
               <svg width="14" height="14" viewBox="0 0 14 14" className="text-muted shrink-0">
-                <path d="M5 2H3v10h2M9 4l3 3-3 3M6 7h6" stroke="currentColor" strokeWidth="1" fill="none" strokeLinecap="round" strokeLinejoin="round" />
+                <path d="M9 4.5L12 7L9 9.5M12 7H5M6 2H3v10h3" stroke="currentColor" strokeWidth="1" fill="none" strokeLinecap="round" strokeLinejoin="round" />
               </svg>
-              disconnect
+              log out
             </button>
           </div>
         </div>
@@ -2027,7 +2177,7 @@ function DeleteConfirmModal({
   onCancel: () => void;
 }) {
   return (
-    <div className="bg-sand border border-ink/20 p-4 rounded-lg shadow-xl w-full animate-fade-in relative z-10">
+    <div className="p-4 w-full animate-fade-in relative z-10">
       <div className="text-xs font-medium mb-4 text-ink">
         Delete <span className="text-dim">"{truncateName(name)}"</span>?
       </div>

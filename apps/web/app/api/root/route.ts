@@ -12,6 +12,7 @@ export async function POST(request: Request) {
 
   const drive = await getDriveClient(USER_ID);
 
+  let driveFolderName: string | null = null;
   try {
     const response = await drive.files.get({
       fileId: folderId,
@@ -21,9 +22,13 @@ export async function POST(request: Request) {
     if (response.data.mimeType !== "application/vnd.google-apps.folder") {
       return NextResponse.json({ error: "Not a folder" }, { status: 400 });
     }
+    driveFolderName = response.data.name || null;
   } catch (error) {
     return NextResponse.json({ error: "Unable to access folder" }, { status: 400 });
   }
+
+  // Use the actual Drive folder name, fall back to user-provided name
+  const resolvedName = name || driveFolderName || null;
 
   const existing = await prisma.driveRoot.findUnique({ where: { userId: USER_ID } });
   if (existing) {
@@ -31,7 +36,7 @@ export async function POST(request: Request) {
       where: { userId: USER_ID },
       data: {
         folderId,
-        name: name || null,
+        name: resolvedName,
         description: description || null,
       },
     });
@@ -40,7 +45,7 @@ export async function POST(request: Request) {
       data: {
         userId: USER_ID,
         folderId,
-        name: name || null,
+        name: resolvedName,
         description: description || null,
       },
     });
@@ -52,6 +57,7 @@ export async function POST(request: Request) {
 export async function DELETE() {
   const root = await prisma.driveRoot.findUnique({ where: { userId: USER_ID } });
   if (root) {
+    await prisma.sortingRule.deleteMany({ where: { driveRootId: root.id } });
     await prisma.agentInstruction.deleteMany({ where: { driveRootId: root.id } });
     await prisma.driveFileCache.deleteMany({ where: { driveRootId: root.id } });
     await prisma.folderCache.deleteMany({ where: { driveRootId: root.id } });
